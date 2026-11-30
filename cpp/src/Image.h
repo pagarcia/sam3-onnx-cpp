@@ -6,58 +6,9 @@
 #include <stdexcept>
 #include <cmath>
 #include <algorithm>
-#include <numeric>    // std::iota
-#include <thread>
-#include <atomic>
-#include <exception>
 #include <limits>
 
-namespace sam2_detail {
-
-// Minimal portable parallel_for (no external deps, works on macOS & Windows).
-template <class F>
-inline void parallel_for(std::size_t begin, std::size_t end, F&& fn, unsigned nthreads = 0) {
-    if (end <= begin) return;
-
-    if (nthreads == 0) nthreads = std::max(1u, std::thread::hardware_concurrency());
-    const std::size_t total = end - begin;
-
-    // Small ranges: do it serially (avoids thread overhead)
-    if (nthreads <= 1 || total < 64) {
-        for (std::size_t i = begin; i < end; ++i) fn(i);
-        return;
-    }
-
-    const std::size_t chunk = (total + nthreads - 1) / nthreads;
-    std::vector<std::thread> threads;
-    threads.reserve(nthreads);
-
-    std::atomic<bool> failed{false};
-    std::exception_ptr eptr = nullptr;
-
-    for (unsigned t = 0; t < nthreads; ++t) {
-        const std::size_t b = begin + t * chunk;
-        if (b >= end) break;
-        const std::size_t e = std::min(end, b + chunk);
-
-        threads.emplace_back([&, b, e]() {
-            try {
-                for (std::size_t i = b; i < e; ++i) {
-                    fn(i);
-                }
-            } catch (...) {
-                if (!failed.exchange(true)) {
-                    eptr = std::current_exception();
-                }
-            }
-        });
-    }
-
-    for (auto& th : threads) th.join();
-    if (eptr) std::rethrow_exception(eptr);
-}
-
-} // namespace sam2_detail
+#include "ImageExecutor.h"
 
 template <typename T>
 class Image {

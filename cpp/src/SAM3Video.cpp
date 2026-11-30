@@ -1,4 +1,6 @@
 #include "SAM3.h"
+#include "SAM3MemoryPlanes.h"
+#include "SAM3MaskResampling.h"
 
 #include <algorithm>
 #include <chrono>
@@ -194,110 +196,28 @@ std::vector<std::size_t> selectConditioningStateIndices(
     return selected;
 }
 
-Image<float> resizeAndThresholdMask(const float* maskData,
-                                    int maskWidth,
-                                    int maskHeight,
-                                    int targetWidth,
-                                    int targetHeight,
-                                    float threshold)
-{
-    if (!maskData || maskWidth <= 0 || maskHeight <= 0 || targetWidth <= 0 || targetHeight <= 0) {
-        return Image<float>();
-    }
-
-    Image<float> lowRes(maskWidth, maskHeight, 1);
-    std::copy(maskData, maskData + static_cast<std::size_t>(maskWidth) * maskHeight, lowRes.getData().begin());
-    Image<float> resized = lowRes.resize(targetWidth, targetHeight);
-    for (float& value : resized.getData()) {
-        value = value > threshold ? 1.0f : 0.0f;
-    }
-    return resized;
-}
-
 std::vector<Image<float>> resizeAndThresholdMaskPlanes(const Ort::Value& tensor,
-                                                       int targetWidth,
-                                                       int targetHeight,
-                                                       float threshold)
+                                                     int targetWidth,
+                                                     int targetHeight,
+                                                     float threshold,
+                                                     bool firstPlaneOnly = false)
 {
-    const auto shape = tensor.GetTensorTypeAndShapeInfo().GetShape();
-    if (shape.size() < 3 || targetWidth <= 0 || targetHeight <= 0) {
+    const auto info = tensor.GetTensorTypeAndShapeInfo();
+    const auto shape = info.GetShape();
+    if (shape.size() < (firstPlaneOnly ? 4u : 3u))
         return {};
-    }
-
-    const int64_t maskHeight64 = shape[shape.size() - 2];
-    const int64_t maskWidth64 = shape[shape.size() - 1];
-    if (maskWidth64 <= 0 || maskHeight64 <= 0) {
+    const auto height = shape[shape.size() - 2];
+    const auto width = shape.back();
+    if (height <= 0 || width <= 0 || height > std::numeric_limits<int>::max()
+        || width > std::numeric_limits<int>::max())
         return {};
-    }
-
-    std::size_t planes = 1;
-    for (std::size_t i = 0; i + 2 < shape.size(); ++i) {
-        if (shape[i] <= 0) {
-            return {};
-        }
-        planes *= static_cast<std::size_t>(shape[i]);
-    }
-
-    const int maskWidth = static_cast<int>(maskWidth64);
-    const int maskHeight = static_cast<int>(maskHeight64);
-    const std::size_t planeSize =
-        static_cast<std::size_t>(maskWidth) * static_cast<std::size_t>(maskHeight);
-    const float* maskData = tensor.GetTensorData<float>();
-    if (!maskData || planeSize == 0 || planes == 0) {
+    const std::size_t count = info.GetElementCount();
+    const std::size_t planeSize = static_cast<std::size_t>(height) * static_cast<std::size_t>(width);
+    if (count < planeSize)
         return {};
-    }
-
-    std::vector<Image<float>> masks;
-    masks.reserve(planes);
-    for (std::size_t i = 0; i < planes; ++i) {
-        masks.emplace_back(targetWidth, targetHeight, 1);
-    }
-    std::vector<float*> destinations;
-    destinations.reserve(planes);
-    for (Image<float>& mask : masks) {
-        destinations.push_back(mask.getData().data());
-    }
-
-    // Resize all candidate planes with one row-parallel pass. The previous
-    // implementation created and joined a new native thread group for every
-    // plane and copied every low-resolution plane into a temporary Image.
-    const double scaleX = static_cast<double>(maskWidth) / targetWidth;
-    const double scaleY = static_cast<double>(maskHeight) / targetHeight;
-    sam2_detail::parallel_for(
-        0,
-        static_cast<std::size_t>(targetHeight),
-        [&](std::size_t targetY) {
-            const double sourceY = (static_cast<double>(targetY) + 0.5) * scaleY - 0.5;
-            int y0 = static_cast<int>(std::floor(sourceY));
-            int y1 = y0 + 1;
-            if (y0 < 0) y0 = 0;
-            if (y1 >= maskHeight) y1 = maskHeight - 1;
-            const double dy = sourceY - static_cast<double>(y0);
-            for (int targetX = 0; targetX < targetWidth; ++targetX) {
-                const double sourceX = (static_cast<double>(targetX) + 0.5) * scaleX - 0.5;
-                int x0 = static_cast<int>(std::floor(sourceX));
-                int x1 = x0 + 1;
-                if (x0 < 0) x0 = 0;
-                if (x1 >= maskWidth) x1 = maskWidth - 1;
-                const double dx = sourceX - static_cast<double>(x0);
-                const std::size_t destinationIndex =
-                    targetY * static_cast<std::size_t>(targetWidth)
-                    + static_cast<std::size_t>(targetX);
-                for (std::size_t plane = 0; plane < planes; ++plane) {
-                    const float* source = maskData + plane * planeSize;
-                    const double v00 = source[static_cast<std::size_t>(y0) * maskWidth + x0];
-                    const double v10 = source[static_cast<std::size_t>(y0) * maskWidth + x1];
-                    const double v01 = source[static_cast<std::size_t>(y1) * maskWidth + x0];
-                    const double v11 = source[static_cast<std::size_t>(y1) * maskWidth + x1];
-                    const double v0 = v00 + (v10 - v00) * dx;
-                    const double v1 = v01 + (v11 - v01) * dx;
-                    const float resized = static_cast<float>(v0 + (v1 - v0) * dy);
-                    destinations[plane][destinationIndex] =
-                        resized > threshold ? 1.0f : 0.0f;
-                }
-            }
-        });
-    return masks;
+    return smseg_sam3::resampleTrackerMasks(tensor.GetTensorData<float>(),
+        firstPlaneOnly ? planeSize : count, static_cast<int>(width), static_cast<int>(height),
+        targetWidth, targetHeight, threshold);
 }
 
 std::vector<float> tensorFloatValues(const Ort::Value& tensor)
@@ -504,19 +424,9 @@ void SAM3::buildTrackerPromptInputs(const SAM3Prompts& prompts,
 Image<float> SAM3::createTrackerMaskFromHighRes(const Ort::Value& predMaskHighRes,
                                                 const SAM3Size& originalImageSize) const
 {
-    const auto shape = predMaskHighRes.GetTensorTypeAndShapeInfo().GetShape();
-    if (shape.size() < 4) {
-        return Image<float>();
-    }
-
-    const float* maskData = predMaskHighRes.GetTensorData<float>();
-    return resizeAndThresholdMask(
-        maskData,
-        static_cast<int>(shape[3]),
-        static_cast<int>(shape[2]),
-        originalImageSize.width,
-        originalImageSize.height,
-        0.0f);
+    auto masks = resizeAndThresholdMaskPlanes(predMaskHighRes, originalImageSize.width,
+                                              originalImageSize.height, 0.0f, true);
+    return masks.empty() ? Image<float>() : std::move(masks.front());
 }
 
 SAM3MaskCandidates SAM3::collectTrackerMaskCandidates(
@@ -673,8 +583,7 @@ void SAM3::buildMemoryInputBuffers(int frameIndex)
     const size_t featurePlaneSize = static_cast<size_t>(64 * 72 * 72);
     const size_t objPtrSize = 256;
 
-    resizeAndClear(m_memoryMaskFeatsScratch, memorySlotCount * featurePlaneSize, 0.0f);
-    resizeAndClear(m_memoryMaskPosScratch, memorySlotCount * featurePlaneSize, 0.0f);
+    MemoryPlanes planes(m_memoryMaskFeatsScratch, m_memoryMaskPosScratch, memorySlotCount, featurePlaneSize);
     resizeAndClear(
         m_memoryMaskTposScratch,
         memorySlotCount,
@@ -700,16 +609,7 @@ void SAM3::buildMemoryInputBuffers(int frameIndex)
             continue;
         }
         const TrackerFrameState& state = *m_conditioningStates[stateIndex];
-        const size_t copyCount = safeMinCount(featurePlaneSize, state.maskmemFeatures.size());
-        const size_t posCopyCount = safeMinCount(featurePlaneSize, state.maskmemPosEnc.size());
-        std::copy_n(
-            state.maskmemFeatures.begin(),
-            copyCount,
-            m_memoryMaskFeatsScratch.begin() + static_cast<ptrdiff_t>(memoryRow * featurePlaneSize));
-        std::copy_n(
-            state.maskmemPosEnc.begin(),
-            posCopyCount,
-            m_memoryMaskPosScratch.begin() + static_cast<ptrdiff_t>(memoryRow * featurePlaneSize));
+        planes.write(memoryRow, state.maskmemFeatures, state.maskmemPosEnc);
         m_memoryMaskTposScratch[memoryRow] = std::max(0, m_constants.numMaskmem - 1);
         ++memoryRow;
     }
@@ -729,16 +629,7 @@ void SAM3::buildMemoryInputBuffers(int frameIndex)
             continue;
         }
         const TrackerFrameState& state = *m_nonConditioningStates[stateIndex];
-        const size_t copyCount = safeMinCount(featurePlaneSize, state.maskmemFeatures.size());
-        const size_t posCopyCount = safeMinCount(featurePlaneSize, state.maskmemPosEnc.size());
-        std::copy_n(
-            state.maskmemFeatures.begin(),
-            copyCount,
-            m_memoryMaskFeatsScratch.begin() + static_cast<ptrdiff_t>(memoryRow * featurePlaneSize));
-        std::copy_n(
-            state.maskmemPosEnc.begin(),
-            posCopyCount,
-            m_memoryMaskPosScratch.begin() + static_cast<ptrdiff_t>(memoryRow * featurePlaneSize));
+        planes.write(memoryRow, state.maskmemFeatures, state.maskmemPosEnc);
         const int temporalAge =
             std::max(0, frameIndex - state.frameIndex - 1);
         m_memoryMaskTposScratch[memoryRow] =
@@ -749,6 +640,8 @@ void SAM3::buildMemoryInputBuffers(int frameIndex)
         ++memoryRow;
         ++relativeMemoryIndex;
     }
+
+    planes.clearUnused(memoryRow);
 
     size_t objRow = 0;
     const std::size_t maxConditioningPointers =
@@ -1427,7 +1320,7 @@ Image<float> SAM3::inferMultiFrameWithEncoderOutputs(std::vector<Ort::Value>& en
         timings.candidateMs += frameElapsedMs(candidateStart);
         timings.candidateCount =
             static_cast<int>(trackerMaskCandidates.masks.size());
-        Image<float> selectedTrackerMask = trackerMaskCandidates.selectedMask;
+        Image<float>& selectedTrackerMask = trackerMaskCandidates.selectedMask;
         int selectedTrackerMaskIndex = trackerMaskCandidates.selectedIndex;
         std::vector<float> selectedTrackerMaskLogitsHighRes;
         std::vector<int64_t> selectedTrackerMaskLogitsShape;
@@ -1599,11 +1492,8 @@ Image<float> SAM3::inferMultiFrameWithEncoderOutputs(std::vector<Ort::Value>& en
             appendNonConditioningState(stateHandle);
         }
 
-        Image<float> mask = denseMaskConditioning
-            ? preparedMask.originalMask
-            : selectedTrackerMask;
+        Image<float> mask = selectedTrackerMask;
         trackerMaskCandidates.selectedIndex = selectedTrackerMaskIndex;
-        trackerMaskCandidates.selectedMask = mask;
         m_lastTrackerMaskCandidates = std::move(trackerMaskCandidates);
         m_hasLastTrackerMaskCandidates = m_lastTrackerMaskCandidates.hasCandidates();
         ++m_segmentFrameIndex;
