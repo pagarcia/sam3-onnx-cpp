@@ -10,6 +10,14 @@
 
 namespace smseg_sam3 {
 
+// Resizing low logits directly can move a threshold crossing compared with
+// sampling the decoder's high-resolution output. Some graphs expose only low logits.
+inline int selectCandidateMaskOutput(int high, int low, std::size_t outputs) noexcept
+{
+    if (high >= 0 && static_cast<std::size_t>(high) < outputs) return high;
+    return low >= 0 && static_cast<std::size_t>(low) < outputs ? low : -1;
+}
+
 // The decoder returns contiguous planes of float logits. Apply the same
 // half-pixel bilinear interpolation and float rounding as Image<float>::resize.
 inline std::vector<Image<float>> resampleTrackerMasks(

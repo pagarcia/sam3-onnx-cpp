@@ -1,3 +1,5 @@
+#include "SAM3NoMemoryEmbedding.h"
+#include "SAM3TrackerPositions.h"
 #include "SAM3.h"
 #include "SAM3CudaInputCache.h"
 #include "SAM3CoreML.h"
@@ -1300,6 +1302,7 @@ bool SAM3::clearSessions()
 
 void SAM3::resetMemory()
 {
+    m_previousPositionEncoding.reset();
     m_hasConditioningState = false;
     m_conditioningStates.clear();
     m_nonConditioningStates.clear();
@@ -1326,7 +1329,37 @@ bool SAM3::lastFrameTimings(SAM3FrameTimings* timingsOut) const
     return true;
 }
 
+const std::vector<float>& TrackerFrameState::positionEncoding() const
+{
+    return compactPositions ? *compactPositions->data : maskmemPosEnc;
+}
+
+static TrackerFrameStateHandle expandedFrame(const TrackerFrameStateHandle& frame)
+{
+    if (!frame || !frame->compactPositions) return frame;
+    const auto& positions = *frame->compactPositions;
+    std::lock_guard<std::mutex> lock(positions.mutex);
+    if (auto prior = positions.expanded.lock()) return prior;
+    auto expanded = std::make_shared<TrackerFrameState>(*frame);
+    expanded->maskmemPosEnc = *positions.data;
+    expanded->compactPositions.reset();
+    positions.expanded = expanded;
+    return expanded;
+}
+
 bool SAM3::captureMemorySnapshot(SAM3MemorySnapshot* snapshotOut) const
+{
+    if (!snapshotOut) return false;
+    SAM3MemorySnapshot snapshot;
+    captureCompactMemorySnapshot(&snapshot);
+    for (auto& frame : snapshot.conditioningStates) frame = expandedFrame(frame);
+    for (auto& frame : snapshot.nonConditioningStates) frame = expandedFrame(frame);
+    snapshot.lastTrackerFrameState = expandedFrame(snapshot.lastTrackerFrameState);
+    *snapshotOut = std::move(snapshot);
+    return true;
+}
+
+bool SAM3::captureCompactMemorySnapshot(SAM3MemorySnapshot* snapshotOut) const
 {
     if (!snapshotOut)
         return false;
@@ -1346,6 +1379,8 @@ void SAM3::restoreMemorySnapshot(const SAM3MemorySnapshot& snapshot)
     m_conditioningStates = snapshot.conditioningStates;
     m_nonConditioningStates = snapshot.nonConditioningStates;
     m_lastTrackerFrameState = snapshot.lastTrackerFrameState;
+    m_previousPositionEncoding = m_lastTrackerFrameState && m_lastTrackerFrameState->compactPositions
+        ? m_lastTrackerFrameState->compactPositions->data : nullptr;
     m_hasLastTrackerFrameState = snapshot.hasLastTrackerFrameState;
     m_segmentFrameIndex = snapshot.segmentFrameIndex;
     m_memoryObjPtrsScratch.clear();
@@ -2458,53 +2493,8 @@ const std::vector<float>& SAM3::buildNoMemoryImageEmbedding(
         return m_noMemoryImageEmbedScratch;
     }
 
-    m_noMemoryImageEmbedScratch.resize(currentVisionCount);
-    if (currentVisionCount == m_constants.noMemEmbed.size()) {
-        for (size_t index = 0; index < currentVisionCount; ++index) {
-            m_noMemoryImageEmbedScratch[index] = currentVisionValues[index] + m_constants.noMemEmbed[index];
-        }
-        m_noMemoryImageEmbedCacheSource = currentVisionValues;
-        m_noMemoryImageEmbedCacheShape = currentVisionShape;
-        m_hasNoMemoryImageEmbedCache = true;
-        return m_noMemoryImageEmbedScratch;
-    }
-
-    if (currentVisionShape.size() != m_constants.noMemEmbedShape.size()
-        || m_constants.noMemEmbed.empty()) {
-        throw std::runtime_error("current_vision_feat and no_mem_embed_bchw shapes are not broadcast-compatible.");
-    }
-
-    std::vector<size_t> noMemStrides(m_constants.noMemEmbedShape.size(), 1);
-    for (size_t dim = m_constants.noMemEmbedShape.size(); dim-- > 1;) {
-        noMemStrides[dim - 1] = noMemStrides[dim] * static_cast<size_t>(m_constants.noMemEmbedShape[dim]);
-    }
-
-    for (size_t dim = 0; dim < currentVisionShape.size(); ++dim) {
-        const int64_t currentExtent = currentVisionShape[dim];
-        const int64_t noMemExtent = m_constants.noMemEmbedShape[dim];
-        if (currentExtent <= 0 || noMemExtent <= 0 || (noMemExtent != 1 && noMemExtent != currentExtent)) {
-            throw std::runtime_error("current_vision_feat and no_mem_embed_bchw shapes are not broadcast-compatible.");
-        }
-    }
-
-    std::vector<size_t> coords(currentVisionShape.size(), 0);
-    for (size_t currentIndex = 0; currentIndex < currentVisionCount; ++currentIndex) {
-        size_t remaining = currentIndex;
-        for (size_t dim = currentVisionShape.size(); dim-- > 0;) {
-            const size_t extent = static_cast<size_t>(currentVisionShape[dim]);
-            coords[dim] = remaining % extent;
-            remaining /= extent;
-        }
-
-        size_t noMemIndex = 0;
-        for (size_t dim = 0; dim < currentVisionShape.size(); ++dim) {
-            const size_t sourceCoord = m_constants.noMemEmbedShape[dim] == 1 ? 0 : coords[dim];
-            noMemIndex += sourceCoord * noMemStrides[dim];
-        }
-
-        m_noMemoryImageEmbedScratch[currentIndex] =
-            currentVisionValues[currentIndex] + m_constants.noMemEmbed[noMemIndex];
-    }
+    addNoMemoryEmbedding(currentVisionValues, currentVisionCount, currentVisionShape,
+                         m_constants.noMemEmbed, m_constants.noMemEmbedShape, m_noMemoryImageEmbedScratch);
     m_noMemoryImageEmbedCacheSource = currentVisionValues;
     m_noMemoryImageEmbedCacheShape = currentVisionShape;
     m_hasNoMemoryImageEmbedCache = true;

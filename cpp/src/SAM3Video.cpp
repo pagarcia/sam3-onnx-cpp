@@ -1,5 +1,6 @@
 #include "SAM3.h"
 #include "SAM3MemoryPlanes.h"
+#include "SAM3TrackerPositions.h"
 #include "SAM3MaskResampling.h"
 
 #include <algorithm>
@@ -458,24 +459,11 @@ SAM3MaskCandidates SAM3::collectTrackerMaskCandidates(
         decoderOutputs[static_cast<size_t>(predMaskHighResIndex)],
         originalImageSize);
 
-    // Candidate masks are thresholded logit fields; the high-res multimask
-    // output is just the low-res logits bilinearly upsampled in-graph, so
-    // resizing the low-res planes to the target size gives the same binary
-    // masks while avoiding three full-resolution resizes per slice.
-    if (predMultimasksIndex >= 0
-        && decoderOutputs.size() > static_cast<size_t>(predMultimasksIndex)) {
-        result.masks = resizeAndThresholdMaskPlanes(
-            decoderOutputs[static_cast<size_t>(predMultimasksIndex)],
-            originalImageSize.width,
-            originalImageSize.height,
-            0.0f);
-    } else if (predMultimasksHighResIndex >= 0
-        && decoderOutputs.size() > static_cast<size_t>(predMultimasksHighResIndex)) {
-        result.masks = resizeAndThresholdMaskPlanes(
-            decoderOutputs[static_cast<size_t>(predMultimasksHighResIndex)],
-            originalImageSize.width,
-            originalImageSize.height,
-            0.0f);
+    const int candidateOutput = selectCandidateMaskOutput(
+        predMultimasksHighResIndex, predMultimasksIndex, decoderOutputs.size());
+    if (candidateOutput >= 0) {
+        result.masks = resizeAndThresholdMaskPlanes(decoderOutputs[static_cast<size_t>(candidateOutput)],
+            originalImageSize.width, originalImageSize.height, 0.0f);
     }
     if (iouScoresIndex >= 0
         && decoderOutputs.size() > static_cast<size_t>(iouScoresIndex)) {
@@ -527,7 +515,6 @@ TrackerFrameState SAM3::captureTrackerState(const std::vector<Ort::Value>& decod
 
     std::vector<int64_t> scratchShape;
     extractTensorData(memoryEncoderOutputs[static_cast<size_t>(m_memoryEncoderFeaturesIndex)], state.maskmemFeatures, scratchShape);
-    extractTensorData(memoryEncoderOutputs[static_cast<size_t>(m_memoryEncoderPosIndex)], state.maskmemPosEnc, scratchShape);
     extractTensorData(decoderOutputs[static_cast<size_t>(m_trackerDecoderObjPtrIndex)], state.objPtr, scratchShape);
 
     if (m_trackerDecoderObjectScoreIndex >= 0
@@ -609,7 +596,7 @@ void SAM3::buildMemoryInputBuffers(int frameIndex)
             continue;
         }
         const TrackerFrameState& state = *m_conditioningStates[stateIndex];
-        planes.write(memoryRow, state.maskmemFeatures, state.maskmemPosEnc);
+        planes.write(memoryRow, state.maskmemFeatures, state.positionEncoding());
         m_memoryMaskTposScratch[memoryRow] = std::max(0, m_constants.numMaskmem - 1);
         ++memoryRow;
     }
@@ -629,7 +616,7 @@ void SAM3::buildMemoryInputBuffers(int frameIndex)
             continue;
         }
         const TrackerFrameState& state = *m_nonConditioningStates[stateIndex];
-        planes.write(memoryRow, state.maskmemFeatures, state.maskmemPosEnc);
+        planes.write(memoryRow, state.maskmemFeatures, state.positionEncoding());
         const int temporalAge =
             std::max(0, frameIndex - state.frameIndex - 1);
         m_memoryMaskTposScratch[memoryRow] =
@@ -931,6 +918,10 @@ bool SAM3::lastTrackerFrameState(TrackerFrameState* stateOut) const
         return false;
     }
     *stateOut = *m_lastTrackerFrameState;
+    if (stateOut->compactPositions) {
+        stateOut->maskmemPosEnc = stateOut->positionEncoding();
+        stateOut->compactPositions.reset();
+    }
     return true;
 }
 
@@ -1442,10 +1433,6 @@ Image<float> SAM3::inferMultiFrameWithEncoderOutputs(std::vector<Ort::Value>& en
                 memoryEncoderOutputs[static_cast<size_t>(m_memoryEncoderFeaturesIndex)],
                 frameState.maskmemFeatures,
                 scratchShape);
-            extractTensorData(
-                memoryEncoderOutputs[static_cast<size_t>(m_memoryEncoderPosIndex)],
-                frameState.maskmemPosEnc,
-                scratchShape);
         } else {
             frameState = captureTrackerState(
                 decoderOutputs,
@@ -1460,6 +1447,10 @@ Image<float> SAM3::inferMultiFrameWithEncoderOutputs(std::vector<Ort::Value>& en
             frameState.effIouScore = 1.0f;
             frameState.hasEffIouScore = true;
         }
+        const auto& positions = memoryEncoderOutputs[static_cast<size_t>(m_memoryEncoderPosIndex)];
+        m_previousPositionEncoding = retainPositionEncoding(positions.GetTensorData<float>(),
+            positions.GetTensorTypeAndShapeInfo().GetElementCount(), m_previousPositionEncoding);
+        frameState.compactPositions = std::make_shared<TrackerFramePositions>(m_previousPositionEncoding);
         timings.captureStateMs += frameElapsedMs(captureStateStart);
         const auto stateUpdateStart = std::chrono::steady_clock::now();
         const TrackerFrameStateHandle stateHandle =

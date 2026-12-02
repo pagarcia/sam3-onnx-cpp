@@ -741,10 +741,11 @@ The tensor must match the encoder input shape exactly, normally `1 x 3 x H x W`,
 
 ## C++ Tracker State And CUDA Experiment
 
-Tracker memory frames are immutable shared states. Memory snapshots therefore
-copy small handles rather than duplicating the `64 x 72 x 72` feature tensors,
-and confidence-only consumers should call `lastTrackerFrameMetrics()` instead
-of copying `lastTrackerFrameState()`.
+Tracker frames share identical position encodings. For frequent save and restore,
+`captureCompactMemorySnapshot()` copies frame handles. Read positions from those
+frames with `positionEncoding()`. The existing `captureMemorySnapshot()` and
+`lastTrackerFrameState()` expose full vectors. Overlapping full snapshots reuse
+the same expanded frames. Use `lastTrackerFrameMetrics()` to read confidence.
 
 The tracker retains multiple conditioning frames and selects at most
 `max_cond_frames_in_attn`, preferring the first frame when the exported

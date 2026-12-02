@@ -209,6 +209,8 @@ struct SAM3Constants {
     int exportMaxObjPtrs = 16;
 };
 
+struct TrackerFramePositions;
+
 struct TrackerFrameState {
     std::vector<float> maskmemFeatures;
     std::vector<float> maskmemPosEnc;
@@ -217,6 +219,10 @@ struct TrackerFrameState {
     float objectScoreLogit = 0.0f;
     float effIouScore = 0.0f;
     bool hasEffIouScore = false;
+    // Compact checkpoints share immutable position data. Legacy snapshots and
+    // lastTrackerFrameState() still provide an independently usable vector.
+    std::shared_ptr<const TrackerFramePositions> compactPositions;
+    const std::vector<float>& positionEncoding() const;
 };
 
 // Scalar-only view for quality gates and diagnostics. Callers that only need
@@ -373,6 +379,8 @@ public:
     bool lastTrackerMaskCandidates(SAM3MaskCandidates* candidatesOut) const;
     void setDiagnosticsOptions(const SAM3DiagnosticsOptions&) {}
     bool runtimeMetadata(SAM3RuntimeMetadata*) const { return false; }
+    // For save/restore in hot loops. Inspect positions through positionEncoding().
+    bool captureCompactMemorySnapshot(SAM3MemorySnapshot* snapshotOut) const;
     bool captureMemorySnapshot(SAM3MemorySnapshot* snapshotOut) const;
     void restoreMemorySnapshot(const SAM3MemorySnapshot& snapshot);
     void resetMemory();
@@ -565,6 +573,7 @@ private:
     bool m_hasConditioningState = false;
     std::deque<TrackerFrameStateHandle> m_conditioningStates;
     std::deque<TrackerFrameStateHandle> m_nonConditioningStates;
+    std::shared_ptr<const std::vector<float>> m_previousPositionEncoding;
     TrackerFrameStateHandle m_lastTrackerFrameState;
     bool m_hasLastTrackerFrameState = false;
     SAM3MaskCandidates m_lastTrackerMaskCandidates;

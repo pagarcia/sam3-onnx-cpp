@@ -38,12 +38,35 @@ void compare(int w, int h, int targetW, int targetH, int planes, float threshold
     }
 }
 
+void checkDecoderResolution()
+{
+    using smseg_sam3::selectCandidateMaskOutput;
+    using smseg_sam3::resampleTrackerMasks;
+    Image<float> low(31,29);
+    std::mt19937 rng(76);
+    for (float& v : low.getData()) v = (int(rng() % 31) - 15) / 8.f;
+    const auto high = low.resize(109,102);
+    const Image<float>* outputs[] = { &low, &high };
+    const auto mask = [&](int highIndex, int lowIndex) {
+        const int index = selectCandidateMaskOutput(highIndex, lowIndex, 2);
+        const auto& plane = *outputs[index];
+        return resampleTrackerMasks(plane.getData().data(), plane.getData().size(), plane.getWidth(),
+                                    plane.getHeight(), 64, 61, 0.f).front().getData();
+    };
+    auto expected = high.resize(64,61).getData();
+    for (float& v : expected) v = v > 0.f ? 1.f : 0.f;
+    if (mask(1,0) != expected || mask(-1,0) == expected || mask(99,0) != mask(-1,0) ||
+        selectCandidateMaskOutput(-1,-1,2) != -1 || selectCandidateMaskOutput(1,-1,2) != 1)
+        throw std::runtime_error("Decoder plane priority or low-resolution fallback changed");
+}
+
 } // namespace
 
 int main()
 {
     try {
         std::mt19937 rng(1843);
+        checkDecoderResolution();
         for (int i = 0; i < 64; ++i) {
             const int w = 1 + rng() % 35, h = 1 + rng() % 37;
             const int tw = 1 + rng() % 47, th = 1 + rng() % 45;
